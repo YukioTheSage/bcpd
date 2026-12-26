@@ -1,0 +1,25 @@
+namespace bcpd.report
+
+test "numbers are grouped by thousands" {
+    assert grouped(0) == "0" && grouped(999) == "999" && grouped(1000) == "1,000" && grouped(4778544) == "4,778,544"
+}
+
+test "the JSON report has jscpd's shape" {
+    provide { std.tasks.PoolTasks } {
+        let code = std.bytes.of_str("f(1,\r\n2,\r\n3)\r\n")
+        let limits = bcpd.source.Limits { min_tokens: 5, min_lines: 1, max_size: 1000 }
+        let sources: Vec<bcpd.source.Source> = []
+        for path in ["a.ts", "b.ts"] {
+            if bcpd.source.parse(path, .TypeScript, code.clone(), limits) is .Some(s) { sources.push(move s) }
+        }
+        let clones = bcpd.detect.run(sources, 5, 1)
+        let text = json(Report { sources: move sources, clones: move clones }).to_str() ?? ""
+        assert text.contains("\"fragment\":\"f(1,\\n2,\\n3)\"") && text.contains("\"endLoc\":{\"line\":3,\"column\":2,\"position\":12}") && text.contains("\"duplicatedLines\":3")
+    }
+}
+
+test "names can not send control characters to the terminal" {
+    let out = std.bytes.Bytes.new()
+    push_path(mut out, "a\u{1b}[31m.ts")
+    assert (out.to_str() ?? "") == "a?[31m.ts"
+}

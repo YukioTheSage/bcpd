@@ -1,0 +1,24 @@
+/// Writes the tokens of the files listed in the first argument, one line for each file.
+namespace bcpd.dev.dump
+
+priv fn one(line: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let parts = line.split("\t")
+    if parts.len() < 2 { return out }
+    let data = std.sys.Fs.read(parts[1]) ?? return out
+    let format = bcpd.lex.format_of(parts[1]) ?? return out
+    let t = bcpd.lex.read(format, data)
+    out.push_str(parts[1])
+    out.push_byte('\t')
+    for i in 0..t.len() { out.push_u64(t.start[i].to_u64()); out.push_byte(':'); out.push_u64(t.end[i].to_u64()); out.push_byte(' ') }
+    out.push_byte('\n')
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let list = std.sys.Fs.read_text(std.os.args()[0]) ?? ""
+        for b in std.tasks.par_map_dynamic(list.lines().view_of(), 8, { l => one(l) }) { std.sys.Stdio.write_out(b) ?? () }
+    }
+    0
+}

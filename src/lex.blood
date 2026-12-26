@@ -1,0 +1,767 @@
+/// JavaScript and TypeScript tokens, cut where a full parser would cut them.
+///
+/// There is no parser here. Three things need context in these languages, and a small stack of open
+/// brackets settles them: whether `/` divides or starts a regular expression, whether `<` compares or
+/// opens JSX, and whether `>>` shifts or closes two type arguments.
+namespace bcpd.lex
+
+@derive(Copy, Eq)
+pub enum Format { JavaScript, Jsx, Tsx, TypeScript }
+
+/// The place of the format in reports, which go by name.
+pub fn Format.index(f: Format) -> u64 { match f { .JavaScript => 0, .Jsx => 1, .Tsx => 2, .TypeScript => 3 } }
+
+pub fn Format.name(f: Format) -> str {
+    match f { .JavaScript => "javascript", .Jsx => "jsx", .Tsx => "tsx", .TypeScript => "typescript" }
+}
+
+/// The format a file name stands for.
+pub fn format_of(name: str) -> Option<Format> {
+    let b: [u8] = name
+    let dot = std.bytes.rfind_byte(b, '.') ?? return .None
+    match name[dot + 1..name.len()] {
+        "ts" | "mts" | "cts" => .Some(.TypeScript)
+        "js" | "mjs" | "cjs" | "es" | "es6" => .Some(.JavaScript)
+        "tsx" => .Some(.Tsx)
+        "jsx" => .Some(.Jsx)
+        _ => .None
+    }
+}
+
+/// The tokens of one file: the hash of each and the bytes it covers.
+pub struct Tokens { pub hash: Vec<u64>, pub start: Vec<u32>, pub end: Vec<u32> }
+
+pub fn Tokens.len(t: Tokens) -> u64 { t.hash.len() }
+
+priv const K: u64 = 0x9E37_79B9_7F4A_7C15
+/// Marks text between JSX tags, which is not the same token as code that reads alike.
+priv const TEXT_SALT: u64 = 0xD6E8_FEB8_6659_FD93
+
+/// Marks the words of `words`, which are no code tokens either.
+priv const WORD_SALT: u64 = 0xA24B_AED4_963E_E407
+
+/// Byte classes: 0 punctuation, 1 letter or other word byte, 2 digit, 3 blank.
+priv const CLASS: [u8; 256] = classes()
+
+priv fn classes() -> [u8; 256] {
+    let t: [u8; 256] = [0; 256]
+    for i in 0..256u64 {
+        let b = i.to_u8()
+        t[i] = if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' || b == '\\' || b >= 128 { 1 }
+            else if b >= '0' && b <= '9' { 2 }
+            else if b == ' ' || (b >= 9 && b <= 13) { 3 }
+            else { 0 }
+    }
+    t
+}
+
+@inline
+@overflow(wrap)
+priv fn hash_of(d: [u8], from: u64, to: u64, salt: u64) -> u64 {
+    let n = to - from
+    let h = salt ^ (n * K)
+    let i = from
+    while i + 8 <= to {
+        h = (h ^ std.bytes.load_u64_le(d, i)) * K
+        h ^= h >> 29
+        i += 8
+    }
+    if i < to {
+        let left = to - i
+        let word: u64 = 0
+        if i + 8 <= d.len() { word = std.bytes.load_u64_le(d, i) & ((1u64 << (left * 8)) - 1) }
+        else { for k in 0..left { word |= d[i + k].to_u64() << (k * 8) } }
+        h = (h ^ word) * K
+    }
+    h = (h ^ (h >> 32)) * 0xD6E8_FEB8_6659_FD93
+    h ^ (h >> 32)
+}
+
+/// What is open around the current byte.
+@derive(Copy, Eq)
+priv enum Kind {
+    /// The file itself.
+    Top,
+    /// `(`; `Control` is the one of `if (`, `while (`, `for (` or `with (`.
+    Paren, Control, Bracket,
+    /// `{` of statements, and `{` of an object literal.
+    Block, Object,
+    /// `${` in a template.
+    Template,
+    /// `{` in a JSX tag and `{` between JSX tags.
+    TagHole, TextHole,
+    /// `<` of type arguments in a JSX tag.
+    TagTypes,
+    OpenTag, CloseTag, Text,
+}
+
+@derive(Copy)
+priv struct Open { kind: Kind, angles: u32, asks: u32 }
+
+/// What the last token was, as far as the next one needs to know.
+@derive(Copy, Eq)
+priv enum Last { Operator, Operand, Word, Property }
+
+priv struct Lexer {
+    format: Format
+    /// Set for a source the parser would give up on: tokens come without JSX or regular expressions.
+    raw: bool
+    out: Tokens
+    opens: Vec<Open>
+    /// `<` seen in this bracket that may be type arguments.
+    angles: u32
+    /// `?` of conditions in this bracket that still wait for their `:`.
+    asks: u32
+    /// Type annotations turned up in a plain JavaScript file.
+    typed: bool
+    /// A string or a template has no end.
+    lost: bool
+    last: Last
+    /// The last word, or the first byte of the last operator.
+    from: u64
+    to: u64
+}
+
+@inline
+priv fn Lexer.emit(mut x: Lexer, d: [u8], from: u64, to: u64) {
+    x.out.hash.push(hash_of(d, from, to, 0))
+    x.out.start.push(from.to_u32())
+    x.out.end.push(to.to_u32())
+}
+
+@inline
+priv fn Lexer.operator(mut x: Lexer, d: [u8], from: u64, to: u64) {
+    x.emit(d, from, to)
+    x.last = .Operator
+    x.from = from
+    x.to = to
+}
+
+priv fn Lexer.push(mut x: Lexer, kind: Kind) {
+    x.opens.push(Open { kind, angles: x.angles, asks: x.asks })
+    x.angles = 0
+    x.asks = 0
+}
+
+priv fn Lexer.pop(mut x: Lexer) -> Kind {
+    if x.opens.len() <= 1 { return .Top }
+    let o = x.opens.pop() ?? Open { kind: .Top, angles: 0, asks: 0 }
+    x.angles = o.angles
+    x.asks = o.asks
+    o.kind
+}
+
+@inline
+priv fn Lexer.top(x: Lexer) -> Kind { x.opens[x.opens.len() - 1].kind }
+
+/// A word of up to 8 bytes as a number, so that words compare in one step; 0 for a longer one.
+priv fn pack(w: [u8]) -> u64 {
+    if w.len() > 8 { return 0 }
+    let key: u64 = 0
+    for i in 0..w.len() { key |= w[i].to_u64() << (i * 8) }
+    key
+}
+
+/// Words after which an operand comes, so `/` starts a regular expression and `<` a tag.
+priv const BEFORE_OPERAND: [u64; 15] = [
+    pack(b"return"), pack(b"typeof"), pack(b"in"), pack(b"of"), pack(b"new"), pack(b"delete"), pack(b"void"), pack(b"throw"),
+    pack(b"case"), pack(b"do"), pack(b"else"), pack(b"yield"), pack(b"await"), pack(b"extends"), pack(b"default"),
+]
+/// Words whose parentheses hold a condition and not a value.
+priv const CONTROL: [u64; 4] = [pack(b"if"), pack(b"while"), pack(b"for"), pack(b"with")]
+
+priv fn takes_operand(w: [u8]) -> bool {
+    if w.len() > 8 { return std.bytes.eq(w, b"instanceof") }
+    let key = pack(w)
+    for k in BEFORE_OPERAND { if k == key { return true } }
+    false
+}
+
+priv fn is_declaring(w: [u8]) -> bool { std.bytes.eq(w, b"const") || std.bytes.eq(w, b"let") || std.bytes.eq(w, b"var") }
+
+/// Whether the word after `type` is the name of a type: not so in `for (const type of types)`.
+priv fn names_type(d: [u8], from: u64, to: u64) -> bool {
+    let w = d[from..to]
+    !(std.bytes.eq(w, b"of") || std.bytes.eq(w, b"in") || std.bytes.eq(w, b"instanceof"))
+}
+
+/// The bytes of the UTF-8 character that starts with `b`.
+priv fn char_len(b: u8) -> u64 { if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 } }
+
+/// Whether the character at `i` is a sign or picture that no name may hold.
+priv fn is_symbol(d: [u8], i: u64) -> bool {
+    let b = d[i]
+    if b == 0xC2 { return i + 1 < d.len() && !(d[i + 1] == 0xAA || d[i + 1] == 0xB5 || d[i + 1] == 0xBA) }
+    b >= 0xF0 || (b == 0xE2 && i + 1 < d.len() && d[i + 1] >= 0x80 && d[i + 1] <= 0xAF)
+}
+
+/// The end of a word outside a parser's reach, where a backslash takes the next byte along.
+priv fn raw_word_end(d: [u8], at: u64) -> u64 {
+    let n = d.len()
+    let i = at
+    while i < n {
+        if d[i] == '\\' { i += 2; continue }
+        if d[i] >= 128 { if is_symbol(d, i) { break }; i += char_len(d[i]); continue }
+        let c = CLASS[d[i].to_u64()]
+        if c != 1 && c != 2 { break }
+        i += 1
+    }
+    std.num.min(i, n)
+}
+
+priv fn is_control(w: [u8]) -> bool {
+    let key = pack(w)
+    for k in CONTROL { if k == key && key != 0 { return true } }
+    false
+}
+
+/// Whether the last token ends an operand.
+priv fn Lexer.after_operand(x: Lexer, d: [u8]) -> bool {
+    match x.last {
+        .Operand | .Property => true
+        .Operator => false
+        .Word => x.to - x.from > 10 || !takes_operand(d[x.from..x.to])
+    }
+}
+
+/// The end of the word that starts at `i`.
+@inline
+priv fn word_end(d: [u8], at: u64) -> u64 {
+    let i = at
+    let n = d.len()
+    while i < n {
+        let c = CLASS[d[i].to_u64()]
+        if c != 1 && c != 2 { break }
+        if d[i] >= 128 {
+            let w = odd_blank(d, i)
+            if w != 0 { break }
+        }
+        // `\u{1F600}` in a name
+        if d[i] == '\\' && i + 2 < n && d[i + 1] == 'u' && d[i + 2] == '{' {
+            while i < n && d[i] != '}' { i += 1 }
+        }
+        i += 1
+    }
+    std.num.min(i, n)
+}
+
+/// The length of the blank outside ASCII at `i`, or 0.
+priv fn odd_blank(d: [u8], i: u64) -> u64 {
+    let n = d.len()
+    if d[i] == 0xC2 && i + 1 < n && d[i + 1] == 0xA0 { return 2 }
+    if i + 2 >= n { return 0 }
+    let (a, b, c) = (d[i], d[i + 1], d[i + 2])
+    if a == 0xEF && b == 0xBB && c == 0xBF { return 3 }
+    if a == 0xE2 && b == 0x80 && ((c >= 0x80 && c <= 0x8A) || c == 0xA8 || c == 0xA9 || c == 0xAF) { return 3 }
+    if a == 0xE3 && b == 0x80 && c == 0x80 { return 3 }
+    0
+}
+
+priv fn number_end(d: [u8], at: u64) -> u64 {
+    let n = d.len()
+    let i = at
+    if d[i] == '0' && i + 1 < n {
+        let p = d[i + 1] | 32
+        if p == 'x' || p == 'b' || p == 'o' { return word_end(d, i) }
+    }
+    let dot = false
+    while i < n {
+        let b = d[i]
+        if b == '.' && !dot { dot = true; i += 1; continue }
+        if (b == 'e' || b == 'E') && i + 1 < n && (d[i + 1] == '+' || d[i + 1] == '-') { i += 2; dot = true; continue }
+        if b == 'e' || b == 'E' { dot = true }
+        let c = CLASS[b.to_u64()]
+        if c != 1 && c != 2 { break }
+        i += 1
+    }
+    i
+}
+
+/// Whether a number that may run into letters is one.
+priv fn is_number(w: [u8]) -> bool {
+    if w.len() > 1 && w[0] == '0' && (w[1] | 32) >= 'b' { return w.len() > 2 }
+    for i in 0..w.len() {
+        let c = w[i]
+        if (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' { continue }
+        if c == '_' && i + 1 < w.len() && w[i + 1] >= '0' && w[i + 1] <= '9' { continue }
+        return c == 'n' && i + 1 == w.len()
+    }
+    true
+}
+
+/// The end of the string at `i`, or `None` when its line ends first.
+priv fn string_end(d: [u8], at: u64) -> Option<u64> {
+    let q = d[at]
+    let n = d.len()
+    let i = at + 1
+    while i < n {
+        let b = d[i]
+        if b == q { return .Some(i + 1) }
+        if b == '\\' {
+            i += if i + 2 < n && d[i + 1] == '\r' && d[i + 2] == '\n' { 3 } else { 2 }
+            continue
+        }
+        if b == '\n' || b == '\r' { return .None }
+        i += 1
+    }
+    .None
+}
+
+/// The end of the regular expression at `i` with its flags, or `None` when its line ends first.
+priv fn regex_end(d: [u8], at: u64) -> Option<u64> {
+    let n = d.len()
+    let i = at + 1
+    let set = false
+    while i < n {
+        let b = d[i]
+        if b == '\n' || b == '\r' { return .None }
+        if b == '\\' { i += 2; continue }
+        if b == '[' { set = true }
+        else if b == ']' { set = false }
+        else if b == '/' && !set { return .Some(word_end(d, i + 1)) }
+        i += 1
+    }
+    .None
+}
+
+/// Template text from `i` on: past the closing backtick (`false`) or the next `${` (`true`).
+priv fn template_end(d: [u8], at: u64) -> (u64, bool) {
+    let n = d.len()
+    let i = at
+    while i < n {
+        let b = d[i]
+        if b == '\\' { i += 2; continue }
+        if b == '`' { return (i + 1, false) }
+        if b == '$' && i + 1 < n && d[i + 1] == '{' { return (i + 2, true) }
+        i += 1
+    }
+    (n, false)
+}
+
+/// Past the comment at `i`; `i` itself when there is none.
+@inline
+priv fn skip_comment(d: [u8], at: u64) -> u64 {
+    let n = d.len()
+    if at + 1 >= n || d[at] != '/' { return at }
+    if d[at + 1] == '/' {
+        let i = at + 2
+        while i < n && d[i] != '\n' && d[i] != '\r' { i += 1 }
+        return i
+    }
+    if d[at + 1] == '*' {
+        let i = at + 2
+        while i + 1 < n {
+            if d[i] == '*' && d[i + 1] == '/' { return i + 2 }
+            i += 1
+        }
+        return n
+    }
+    at
+}
+
+priv fn skip_blanks(d: [u8], at: u64) -> u64 {
+    let i = at
+    let n = d.len()
+    while i < n {
+        if CLASS[d[i].to_u64()] == 3 { i += 1; continue }
+        let j = skip_comment(d, i)
+        if j == i { break }
+        i = j
+    }
+    i
+}
+
+/// The length of the operator at `i`, without `>` runs and brackets.
+@inline
+priv fn operator_len(d: [u8], i: u64) -> u64 {
+    let n = d.len()
+    let b = d[i]
+    let c = if i + 1 < n { d[i + 1] } else { 0u8 }
+    let e = if i + 2 < n { d[i + 2] } else { 0u8 }
+    match b {
+        '.' => if c == '.' && e == '.' { 3 } else { 1 }
+        '=' => if c == '=' { if e == '=' { 3 } else { 2 } } else if c == '>' { 2 } else { 1 }
+        '!' => if c == '=' { if e == '=' { 3 } else { 2 } } else { 1 }
+        '+' | '-' => if c == b || c == '=' { 2 } else { 1 }
+        '*' => if c == '*' { if e == '=' { 3 } else { 2 } } else if c == '=' { 2 } else { 1 }
+        '%' | '^' | '/' => if c == '=' { 2 } else { 1 }
+        '&' | '|' => if c == b { if e == '=' { 3 } else { 2 } } else if c == '=' { 2 } else { 1 }
+        '<' => if c == '<' { if e == '=' { 3 } else { 2 } } else if c == '=' { 2 } else { 1 }
+        '?' => if c == '?' { if e == '=' { 3 } else { 2 } } else if c == '.' && !(e >= '0' && e <= '9') { 2 } else { 1 }
+        _ => 1
+    }
+}
+
+/// Whether the `<` at `i`, where an operand is due, opens a tag and not the type parameters of an arrow
+/// function.
+priv fn opens_tag(format: Format, d: [u8], at: u64) -> bool {
+    let n = d.len()
+    let i = skip_blanks(d, at + 1)
+    if i >= n { return false }
+    if d[i] == '>' { return true }
+    if CLASS[d[i].to_u64()] != 1 { return false }
+    if !(format is .Tsx) { return true }
+    let w = word_end(d, i)
+    if std.bytes.eq(d[i..w], b"const") { return false }
+    let j = skip_blanks(d, w)
+    if j < n && d[j] == ',' { return false }
+    // `<T>(x: T) => …`
+    if j + 1 < n && d[j] == '>' && d[j + 1] == '(' {
+        let k = skip_blanks(d, j + 2)
+        let m = skip_blanks(d, word_end(d, k))
+        if m > k && m < n && (d[m] == ':' || (d[m] == '?' && m + 1 < n && d[m + 1] == ':')) { return false }
+    }
+    let v = word_end(d, j)
+    if !(v > j && std.bytes.eq(d[j..v], b"extends")) { return true }
+    // `<T extends X>` declares a type; `<T extends={x}>` and `<T extends>` are tags.
+    let after = skip_blanks(d, v)
+    after < n && (d[after] == '=' || d[after] == '>' || d[after] == '/')
+}
+
+/// The tokens of `d`. A plain JavaScript file with type annotations (Flow) is no JavaScript to a parser, so it
+/// is read without JSX and regular expressions, which only a parser can tell apart.
+pub fn read(format: Format, d: [u8]) -> Tokens {
+    let x = scan(format, false, d)
+    if x.typed { x = scan(format, true, d) }
+    if x.lost || x.out.len() == 0 { return words(d) }
+    move x.out
+}
+
+/// Every word and every sign, comments included: for a source of comments alone, or one that makes no sense
+/// as code.
+priv fn words(d: [u8]) -> Tokens {
+    let n = d.len()
+    let out = Tokens { hash: [], start: [], end: [] }
+    let i: u64 = 0
+    while i < n {
+        let c = CLASS[d[i].to_u64()]
+        if c == 3 { i += 1; continue }
+        let e = i + char_len(d[i])
+        if (c == 1 && d[i] != '\\' && !(d[i] >= 128 && is_symbol(d, i))) || c == 2 {
+            while e < n {
+                let k = CLASS[d[e].to_u64()]
+                if (k != 1 && k != 2) || d[e] == '\\' || (d[e] >= 128 && is_symbol(d, e)) { break }
+                e += char_len(d[e])
+            }
+        }
+        e = std.num.min(e, n)
+        out.hash.push(hash_of(d, i, e, WORD_SALT))
+        out.start.push(i.to_u32())
+        out.end.push(e.to_u32())
+        i = e
+    }
+    out
+}
+
+priv fn scan(format: Format, raw: bool, d: [u8]) -> Lexer {
+    let n = d.len()
+    let room = n / 5 + 16
+    let x = Lexer {
+        format, raw
+        out: Tokens { hash: Vec.with_capacity<u64>(room), start: Vec.with_capacity<u32>(room), end: Vec.with_capacity<u32>(room) }
+        opens: [Open { kind: .Top, angles: 0, asks: 0 }], angles: 0, asks: 0, typed: false, lost: false, last: .Operator, from: 0, to: 0
+    }
+    let plain = !raw && !(format is .TypeScript | .Tsx)
+    let i: u64 = 0
+    if n > 2 && d[0] == '#' && d[1] == '!' { while i < n && d[i] != '\n' { i += 1 } }
+    while i < n {
+        let kind = x.top()
+        if kind is .Text { i = x.text(d, i); continue }
+        let b = d[i]
+        let class = CLASS[b.to_u64()]
+        if class == 3 { i += 1; continue }
+        if b == '/' {
+            let j = skip_comment(d, i)
+            if j != i { i = j; continue }
+        }
+        if kind is .OpenTag | .CloseTag { i = x.tag(d, i, kind); continue }
+        if class == 1 {
+            if b >= 128 {
+                let w = odd_blank(d, i)
+                if w != 0 { i += w; continue }
+            }
+            if raw && b >= 128 && is_symbol(d, i) { i += std.num.max(char_len(b), 1); continue }
+            let e = if raw { raw_word_end(d, i) } else { word_end(d, i) }
+            if x.last is .Word && plain && std.bytes.eq(d[x.from..x.to], b"type") && i == x.to + 1 && names_type(d, i, e) { x.typed = true }
+            if x.typed { break }
+            let property = x.last is .Operator && x.to > 0 && x.to <= i && d[x.to - 1] == '.' && x.to - x.from < 3
+            x.emit(d, i, e)
+            x.last = if property { .Property } else { .Word }
+            x.from = i
+            x.to = e
+            i = e
+            continue
+        }
+        i = x.code(d, i, class)
+    }
+    move x
+}
+
+/// Numbers, strings, brackets and operators.
+priv fn Lexer.code(mut x: Lexer, d: [u8], i: u64, class: u8) -> u64 {
+    let n = d.len()
+    let b = d[i]
+    if class == 2 || (b == '.' && i + 1 < n && d[i + 1] >= '0' && d[i + 1] <= '9') {
+        let e = number_end(d, i)
+        // The `9_$` that a character set leaves behind is no number, and jscpd's lexer stops there.
+        if x.raw && !is_number(d[i..e]) { return n }
+        x.emit(d, i, e)
+        x.last = .Operand
+        return e
+    }
+    match b {
+        '"' | '\'' => {
+            let end = string_end(d, i)
+            let .Some(e) = end else {
+                // The parser drops the rest of the line. Without one, the file is no code.
+                if x.raw { x.lost = true }
+                let e = i + 1
+                while e < n && d[e] != '\n' && d[e] != '\r' { e += 1 }
+                return e
+            }
+            x.emit(d, i, e)
+            x.last = .Operand
+            e
+        }
+        '`' => x.template(d, i, i + 1)
+        '(' => {
+            let control = x.last is .Word && is_control(d[x.from..x.to])
+            x.operator(d, i, i + 1)
+            x.push(if control { .Control } else { .Paren })
+            i + 1
+        }
+        '[' => { x.operator(d, i, i + 1); x.push(.Bracket); i + 1 }
+        '{' => {
+            let object = match x.last {
+                .Operand | .Property => false
+                .Word => x.after_operand(d) == false && !std.bytes.eq(d[x.from..x.to], b"do") && !std.bytes.eq(d[x.from..x.to], b"else")
+                .Operator => x.to > 0 && (match d[x.to - 1] { ';' | '{' | '}' | ')' | '>' => false, _ => true })
+            }
+            x.operator(d, i, i + 1)
+            x.push(if object { .Object } else { .Block })
+            i + 1
+        }
+        ')' | ']' => {
+            let kind = x.pop()
+            x.operator(d, i, i + 1)
+            if !(kind is .Control) { x.last = .Operand }
+            i + 1
+        }
+        '}' => {
+            let kind = x.pop()
+            if kind is .Template { return x.template(d, i, i + 1) }
+            x.operator(d, i, i + 1)
+            if kind is .Object { x.last = .Operand }
+            i + 1
+        }
+        '#' => {
+            let e = word_end(d, i + 1)
+            x.emit(d, i, e)
+            x.last = .Operand
+            e
+        }
+        '/' => {
+            if !x.raw && !x.after_operand(d) && (regex_end(d, i) is .Some(e)) {
+                x.emit(d, i, e)
+                x.last = .Operand
+                return e
+            }
+            let e = i + operator_len(d, i)
+            x.operator(d, i, e)
+            e
+        }
+        '<' => x.less(d, i)
+        '>' => x.greater(d, i)
+        ';' => { x.angles = 0; x.asks = 0; x.operator(d, i, i + 1); i + 1 }
+        _ => {
+            let e = i + operator_len(d, i)
+            let same = d[i] == '+' || d[i] == '-'
+            // `x++` and `x!` still end an operand.
+            let keep = x.after_operand(d) && ((same && e == i + 2 && d[i + 1] == b) || (b == '!' && e == i + 1))
+            if !x.raw && !(x.format is .TypeScript | .Tsx) { x.annotation(d, i, e) }
+            if e == i + 2 && (b == '&' || b == '|' || b == '?') && d[i + 1] == b { x.angles = 0 }
+            x.operator(d, i, e)
+            if keep { x.last = .Operand }
+            e
+        }
+    }
+}
+
+/// Notes a `:` or `?` that only a type annotation explains.
+priv fn Lexer.annotation(mut x: Lexer, d: [u8], i: u64, e: u64) {
+    if e != i + 1 { return }
+    if d[i] == '?' {
+        let j = skip_blanks(d, e)
+        if j < d.len() && (d[j] == ':' || d[j] == ')' || d[j] == ',') { x.typed = true }
+        x.asks += 1
+    } else if d[i] == ':' {
+        if x.asks > 0 { x.asks -= 1; return }
+        if x.top() is .Paren | .Control | .Bracket { x.typed = true }
+        else if x.top() is .Top | .Block && x.declares(d) { x.typed = true }
+    }
+}
+
+/// Whether the `:` to come gives the type of a variable or the result of a function.
+priv fn Lexer.declares(x: Lexer, d: [u8]) -> bool {
+    let k = x.out.len()
+    if k < 3 { return false }
+    if x.last is .Word { return is_declaring(x.at(d, k - 2)) }
+    if !std.bytes.eq(x.at(d, k - 1), b")") { return false }
+    // Back over the parameters, then look for the `case` of `case f(x):`.
+    let depth: u64 = 0
+    let i = k
+    while i > 0 {
+        i -= 1
+        let t = x.at(d, i)
+        if std.bytes.eq(t, b")") { depth += 1 }
+        else if std.bytes.eq(t, b"(") { depth -= 1; if depth == 0 { break } }
+    }
+    for _ in 0..16u64 {
+        if i == 0 { return true }
+        i -= 1
+        let t = x.at(d, i)
+        if std.bytes.eq(t, b"case") { return false }
+        if t.len() == 1 && (t[0] == ';' || t[0] == '{' || t[0] == '}') { return true }
+    }
+    true
+}
+
+/// The bytes of token `i`.
+priv fn Lexer.at(x: Lexer, d: [u8], i: u64) -> [u8] { d[x.out.start[i].to_u64()..x.out.end[i].to_u64()] }
+
+priv fn Lexer.template(mut x: Lexer, d: [u8], from: u64, at: u64) -> u64 {
+    let (e, hole) = template_end(d, at)
+    if x.raw && !hole && (e > d.len() || d[e - 1] != '`' || e == at) { x.lost = true }
+    let end = std.num.min(e, d.len())
+    if hole {
+        x.operator(d, from, end)
+        x.push(.Template)
+    } else {
+        x.emit(d, from, end)
+        x.last = .Operand
+    }
+    end
+}
+
+priv fn Lexer.less(mut x: Lexer, d: [u8], i: u64) -> u64 {
+    let typed = x.format is .TypeScript
+    if !x.raw && !typed && !x.after_operand(d) && opens_tag(x.format, d, i) {
+        x.operator(d, i, i + 1)
+        x.push(.OpenTag)
+        return i + 1
+    }
+    let e = i + operator_len(d, i)
+    // `a < b` compares; type arguments touch their name or their `<`.
+    let apart = i > 0 && d[i - 1] == ' ' && e < d.len() && d[e] == ' '
+    if e == i + 1 && !apart { x.angles += 1 }
+    x.operator(d, i, e)
+    e
+}
+
+/// `>` closes type arguments when enough `<` are open, and is an operator otherwise.
+priv fn Lexer.greater(mut x: Lexer, d: [u8], i: u64) -> u64 {
+    let n = d.len()
+    if x.top() is .TagTypes && x.angles == 0 {
+        x.operator(d, i, i + 1)
+        let _ = x.pop()
+        return i + 1
+    }
+    let count: u64 = 1
+    while count < 3 && i + count < n && d[i + count] == '>' { count += 1 }
+    let assigns = i + count < n && d[i + count] == '='
+    let joins = if x.top() is .TagTypes { false }
+        else if x.raw { assigns || (count > 1 && operand_starts(d, i + count)) }
+        else if x.format is .TypeScript | .Tsx { x.angles.to_u64() < count }
+        else { true }
+    if !joins || (count == 1 && !assigns) {
+        x.angles = if x.angles > 0 { x.angles - 1 } else { 0 }
+        x.operator(d, i, i + 1)
+        // `f<T>/…` never happens, but `<T>(x)` and `as A<B>` end like an operand.
+        return i + 1
+    }
+    let e = i + count + (if assigns { 1u64 } else { 0u64 })
+    x.operator(d, i, e)
+    e
+}
+
+priv fn operand_starts(d: [u8], at: u64) -> bool {
+    let i = skip_blanks(d, at)
+    if i >= d.len() { return false }
+    let c = CLASS[d[i].to_u64()]
+    c == 1 || c == 2 || d[i] == '"' || d[i] == '\'' || d[i] == '`'
+}
+
+/// One token of a JSX tag.
+priv fn Lexer.tag(mut x: Lexer, d: [u8], i: u64, kind: Kind) -> u64 {
+    let n = d.len()
+    let b = d[i]
+    let class = CLASS[b.to_u64()]
+    if class == 1 || class == 2 {
+        let e = i
+        while e < n && (CLASS[d[e].to_u64()] == 1 || CLASS[d[e].to_u64()] == 2 || d[e] == '-') { e += 1 }
+        x.operator(d, i, e)
+        return e
+    }
+    match b {
+        '"' | '\'' => {
+            let e = i + 1
+            while e < n && d[e] != b { e += 1 }
+            e = std.num.min(e + 1, n)
+            x.operator(d, i, e)
+            e
+        }
+        '{' => { x.operator(d, i, i + 1); x.push(.TagHole); i + 1 }
+        '<' => {
+            let value = x.to > 0 && d[x.to - 1] == '='
+            x.operator(d, i, i + 1)
+            x.push(if value { .OpenTag } else { .TagTypes })
+            i + 1
+        }
+        '>' => {
+            let empty = x.to > 0 && d[x.to - 1] == '/' && x.to - x.from == 1
+            x.operator(d, i, i + 1)
+            let _ = x.pop()
+            if kind is .CloseTag { if x.top() is .Text { let _ = x.pop() } }
+            else if !empty { x.push(.Text); return i + 1 }
+            if !(x.top() is .Text | .OpenTag) { x.last = .Operand }
+            i + 1
+        }
+        _ => { x.operator(d, i, i + 1); i + 1 }
+    }
+}
+
+/// Text between tags, then the `{` or `<` that ends it.
+priv fn Lexer.text(mut x: Lexer, d: [u8], at: u64) -> u64 {
+    let n = d.len()
+    let i = at
+    while i < n && d[i] != '{' && d[i] != '<' { i += 1 }
+    if i > at {
+        x.out.hash.push(hash_of(d, at, i, TEXT_SALT))
+        x.out.start.push(at.to_u32())
+        x.out.end.push(i.to_u32())
+    }
+    if i >= n { return n }
+    x.operator(d, i, i + 1)
+    if d[i] == '{' { x.push(.TextHole); return i + 1 }
+    let j = skip_blanks(d, i + 1)
+    if j < n && d[j] == '/' {
+        x.operator(d, j, j + 1)
+        x.push(.CloseTag)
+        return j + 1
+    }
+    x.push(.OpenTag)
+    i + 1
+}
+
+/// Whether `needle` occurs in `d`.
+pub fn contains(d: [u8], needle: [u8]) -> bool {
+    let n = d.len()
+    let i: u64 = 0
+    while i + needle.len() <= n {
+        i = std.bytes.find_byte(d, i, n, needle[0])
+        if i + needle.len() > n { return false }
+        if std.bytes.eq(d[i..i + needle.len()], needle) { return true }
+        i += 1
+    }
+    false
+}

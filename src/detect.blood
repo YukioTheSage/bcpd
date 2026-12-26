@@ -1,0 +1,428 @@
+/// Finding the clones.
+///
+/// A clone is a run of at least `window` equal tokens in two places. The clones and their order are those of
+/// jscpd 5.4: a file is compared with the first place that held each window, and a second pass adds pairs of
+/// later copies that cover lines nothing else does.
+///
+/// What is different is the work before that. Almost every window of a codebase occurs once, so all cores first
+/// find the few that may come up again, and only those reach the part that has to go in order.
+namespace bcpd.detect
+
+@derive(Copy)
+pub struct Fragment { pub source: u32, pub first: u32, pub last: u32, pub from: u32, pub to: u32 }
+
+/// The same tokens in two places. `from` and `to` are lines, `first` and `last` tokens.
+@derive(Copy)
+pub struct Clone { pub a: Fragment, pub b: Fragment, pub tokens: u32 }
+
+pub fn Clone.lines(c: Clone) -> u64 { (c.a.to - c.a.from + 1).to_u64() }
+
+@derive(Copy)
+priv struct Hit { hash: u64, at: u32 }
+
+priv const NONE: u32 = 0xFFFF_FFFF
+
+/// Where a repeated window was seen: first of all, and the first two places that matched each other.
+@derive(Copy)
+priv struct Seen { hash: u64, source: u32, at: u32, s0: u32, t0: u32, s1: u32, t1: u32 }
+
+/// A hash table from window hashes to `Seen`.
+priv struct Table { slots: Vec<u32>, mask: u64, seen: Vec<Seen> }
+
+priv fn Table.new(count: u64) -> Table {
+    let size: u64 = 1024
+    while size < count * 2 { size *= 2 }
+    Table { slots: Vec.filled<u32>(size, NONE), mask: size - 1, seen: [] }
+}
+
+/// The slot of `hash`: the one that holds it, or the free one where it goes.
+@inline
+@overflow(wrap)
+priv fn Table.slot(t: Table, hash: u64) -> u64 {
+    let i = (hash >> 20) & t.mask
+    loop {
+        let k = t.slots[i]
+        if k == NONE || t.seen[k.to_u64()].hash == hash { break i }
+        i = (i + 1) & t.mask
+        continue
+    }
+}
+
+priv const BASE: u64 = 0x9E37_79B9_7F4A_7C15
+/// A window's mark is the smallest hash of these many runs of tokens inside it. Equal windows have the same
+/// mark, and neighbors mostly share theirs, so looking for repeated marks first is little work.
+priv const RUNS: u64 = 16
+
+@overflow(wrap)
+priv fn power(n: u64) -> u64 {
+    let p: u64 = 1
+    for _ in 0..n { p *= BASE }
+    p
+}
+
+/// The marks of a file: for windows next to each other that share one, the mark in the upper half and the
+/// first of the windows in the lower.
+@overflow(wrap)
+pub fn marks(h: [u64], window: u64) -> Vec<u64> {
+    let n = h.len()
+    if n < window { return [] }
+    let out = Vec.with_capacity<u64>(n / 6 + 4)
+    let runs = std.num.min(RUNS, window)
+    let run = window + 1 - runs
+    let run_lead = power(run - 1)
+    let recent: [u64; 16] = [0; 16]
+    let r: u64 = 0
+    for i in 0..run - 1 { r = r * BASE + h[i] }
+    let low: u64 = std.u64.MAX
+    let marked: u64 = low
+    let gone = h[0..n + 1 - run]
+    let come = h[run - 1..n]
+    let count = std.num.min(gone.len(), come.len())
+    for i in 0..count {
+        r = r * BASE + come[i]
+        let m = ((r * 0xD6E8_FEB8_6659_FD93) & 0xFFFF_FFFF_0000_0000) | i
+        r -= run_lead * gone[i]
+        recent[i & 15] = m
+        if m < low { low = m }
+        else if (low & 0xFFFF_FFFF) + runs <= i {
+            low = m
+            for back in 1..runs {
+                let c = recent[(i - back) & 15]
+                if c < low { low = c }
+            }
+        }
+        if low != marked && i + 1 >= runs {
+            marked = low
+            out.push((low & 0xFFFF_FFFF_0000_0000) | (i + 1 - runs))
+        }
+    }
+    out
+}
+
+/// Two bits for each slot: seen once, seen again. Slots two hashes share only let more through.
+priv struct Repeats { words: Vec<std.sync.Atomic<u64>> }
+
+/// A filter with at least two slots for each of `count` hashes.
+priv fn repeats_for(count: u64) -> Repeats {
+    let size: u64 = 64
+    while size * 16 < count { size *= 2 }
+    let words: Vec<std.sync.Atomic<u64>> = Vec.with_capacity<std.sync.Atomic<u64>>(size)
+    for _ in 0..size { words.push(std.sync.Atomic.new(0u64)) }
+    Repeats { words: move words }
+}
+
+@inline
+@overflow(wrap)
+priv fn Repeats.note(f: Repeats, h: u64) {
+    let words = f.words.view_of()
+    let at = (h >> 5) & (words.len() - 1)
+    let once = 1u64 << ((h & 31) * 2)
+    let old = words[at].load(.Relaxed)
+    if old & (once << 1) != 0 { return }
+    if old & once != 0 || words[at].fetch_or(once, .Relaxed) & once != 0 { let _ = words[at].fetch_or(once << 1, .Relaxed) }
+}
+
+@inline
+@overflow(wrap)
+priv fn Repeats.is_repeated(f: Repeats, h: u64) -> bool {
+    let words = f.words.view_of()
+    words[(h >> 5) & (words.len() - 1)].load(.Relaxed) & (2u64 << ((h & 31) * 2)) != 0
+}
+
+priv fn note_marks(marks: [u64], f: Repeats) -> bool {
+    for m in marks { f.note(m >> 32) }
+    true
+}
+
+/// The windows whose mark comes up again. Their own hashes go into `exact`.
+@overflow(wrap)
+priv fn candidates(h: [u64], marks: [u64], window: u64, repeated: Repeats, exact: Repeats) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let lead = power(window - 1)
+    let (hash, ready): (u64, u64) = (0, std.u64.MAX)
+    for k in 0..marks.len() {
+        if !repeated.is_repeated(marks[k] >> 32) { continue }
+        let from = marks[k] & 0xFFFF_FFFF
+        let to = if k + 1 < marks.len() { marks[k + 1] & 0xFFFF_FFFF } else { h.len() + 1 - window }
+        // `hash` covers the window at `ready` but for its last token.
+        if ready != from {
+            hash = 0
+            for t in h[from..from + window - 1] { hash = hash * BASE + t }
+        }
+        for at in from..to {
+            hash = hash * BASE + h[at + window - 1]
+            out.push(Hit { hash, at: at.to_u32() })
+            exact.note(hash >> 20)
+            hash -= lead * h[at]
+        }
+        ready = to
+    }
+    out
+}
+
+priv fn again(hits: [Hit], exact: Repeats) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    for h in hits { if exact.is_repeated(h.hash >> 20) { out.push(h) } }
+    out
+}
+
+/// A clone that still grows.
+@derive(Copy)
+priv struct Growing { source: u32, from: u32, at: u32, len: u32 }
+
+/// The sources of one format, in the order of their paths, and what was found in them.
+priv struct Search {
+    sources: view Vec<bcpd.source.Source>
+    window: u64
+    min_lines: u32
+    clones: Vec<Clone>
+    /// The clones of the formats before.
+    base: u64
+}
+
+/// All clones of `sources`, which are sorted by format and then by path. They come sorted by the places of
+/// their first and then of their second copy.
+pub fn run(sources: Vec<bcpd.source.Source>, window: u64, min_lines: u32) -> Vec<Clone> needs { std.tasks.Tasks } {
+    let s = Search { sources, window, min_lines, clones: [], base: 0 }
+    let from: u64 = 0
+    while from < sources.len() {
+        let to = from + 1
+        while to < sources.len() && sources[to].format == sources[from].format { to += 1 }
+        s.group(from.to_u32(), to.to_u32())
+        from = to
+    }
+    by_place(sources, s.clones)
+}
+
+/// The clones sorted by path, over all formats.
+priv fn by_place(sources: Vec<bcpd.source.Source>, clones: Vec<Clone>) -> Vec<Clone> {
+    let order: Vec<u32> = []
+    for i in 0..sources.len() { order.push(i.to_u32()) }
+    order.sort_by({ a, b => sources[a.to_u64()].path.cmp(sources[b.to_u64()].path) })
+    let rank = Vec.filled<u64>(sources.len(), 0)
+    for i in 0..order.len() { rank[order[i].to_u64()] = i }
+    let keys: Vec<Place> = []
+    for i in 0..clones.len() {
+        let c = clones[i]
+        keys.push(Place {
+            a: (rank[c.a.source.to_u64()] << 32) | c.a.from.to_u64(), b: (rank[c.b.source.to_u64()] << 32) | c.b.from.to_u64(), clone: i,
+        })
+    }
+    keys.sort()
+    let out = Vec.with_capacity<Clone>(clones.len())
+    for k in keys { out.push(clones[k.clone]) }
+    out
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Place { a: u64, b: u64, clone: u64 }
+
+@inline
+priv fn Search.hashes(s: Search, source: u32) -> [u64] { s.sources[source.to_u64()].tokens.hash.view_of() }
+
+priv fn Search.group(mut s: Search, from: u32, to: u32) needs { std.tasks.Tasks } {
+    let order: Vec<u32> = []
+    let total: u64 = 0
+    for f in from..to { order.push(f); total += s.hashes(f).len() }
+    let sources: view Vec<bcpd.source.Source> = s.sources
+    let window = s.window
+    let repeated = repeats_for(total / 4)
+    let _ = std.tasks.par_map_dynamic(order.view_of(), 16, { f => note_marks(sources[f.to_u64()].marks, repeated) })
+    let exact = repeats_for(total / 4)
+    let some = std.tasks.par_map_dynamic(order.view_of(), 16, { f =>
+        candidates(sources[f.to_u64()].tokens.hash, sources[f.to_u64()].marks, window, repeated, exact)
+    })
+    let hits = std.tasks.par_map_dynamic(some.view_of(), 16, { hits => again(hits, exact) })
+    let count: u64 = 0
+    for h in hits { count += h.len() }
+    s.base = s.clones.len()
+    let table = Table.new(count)
+    for i in 0..order.len() { s.file(order[i], hits[i], mut table) }
+    s.second(table)
+    s.settle()
+}
+
+/// Compares one file with what came before it.
+priv fn Search.file(mut s: Search, source: u32, hits: [Hit], mut t: Table) {
+    let w = s.window.to_u32()
+    let growing: Option<Growing> = .None
+    // Where the last clone with each other source ended: the next one does not reach back past it.
+    let floors: Map<u32, u32> = Map.new()
+    let before: u32 = 0
+    for hit in hits {
+        if growing is .Some(g) && hit.at != before + 1 {
+            s.close(g, source, mut floors)
+            growing = .None
+        }
+        before = hit.at
+        let anchor: u32 = 0
+        let grows = false
+        if growing is .Some(g) {
+            anchor = g.from + (hit.at - g.at)
+            let a = s.hashes(g.source)
+            let last = (anchor + w - 1).to_u64()
+            grows = last < a.len() && a[last] == s.hashes(source)[(hit.at + w - 1).to_u64()]
+        }
+        let slot = t.slot(hit.hash)
+        let k = t.slots[slot]
+        let known: Option<(u32, u32)> = .None
+        if k != NONE {
+            let e = t.seen[k.to_u64()]
+            let full = e.s1 != NONE
+            if grows && full {}
+            else if grows && (growing is .Some(g)) && e.source == g.source && e.at == anchor { known = .Some((e.source, e.at)) }
+            else if s.equal(e.source, e.at, source, hit.at) { known = .Some((e.source, e.at)) }
+        }
+        if grows {
+            if growing is .Some(g) { growing = .Some(Growing { len: g.len + 1, ..g }) }
+        } else {
+            if growing is .Some(g) { s.close(g, source, mut floors) }
+            growing = .None
+            if known is .Some(p) {
+                let back = s.reach(p.0, p.1, source, hit.at, floors.lookup(p.0) ?? 0)
+                growing = .Some(Growing { source: p.0, from: p.1 - back, at: hit.at - back, len: w + back })
+            } else if k == NONE {
+                t.slots[slot] = t.seen.len().to_u32()
+                t.seen.push(Seen { hash: hit.hash, source, at: hit.at, s0: NONE, t0: 0, s1: NONE, t1: 0 })
+            } else {
+                t.seen[k.to_u64()].source = source
+                t.seen[k.to_u64()].at = hit.at
+            }
+        }
+        if known is .Some(p) {
+            remember(mut t.seen[k.to_u64()], p.0, p.1)
+            remember(mut t.seen[k.to_u64()], source, hit.at)
+        }
+    }
+    if growing is .Some(g) { s.close(g, source, mut floors) }
+}
+
+priv fn remember(mut e: Seen, source: u32, at: u32) {
+    if e.s0 == NONE { e.s0 = source; e.t0 = at }
+    else if e.s0 == source && e.t0 == at {}
+    else if e.s1 == NONE { e.s1 = source; e.t1 = at }
+}
+
+/// Whether two windows hold the same tokens: equal hashes of windows do not prove it.
+priv fn Search.equal(s: Search, a: u32, a_at: u32, b: u32, b_at: u32) -> bool {
+    if a == b && a_at == b_at { return false }
+    let (x, y) = (s.hashes(a), s.hashes(b))
+    let (i, j) = (a_at.to_u64(), b_at.to_u64())
+    if i + s.window > x.len() || j + s.window > y.len() { return false }
+    for k in 0..s.window { if x[i + k] != y[j + k] { return false } }
+    true
+}
+
+/// How many tokens before two equal windows are equal as well.
+priv fn Search.reach(s: Search, a: u32, a_at: u32, b: u32, b_at: u32, floor: u32) -> u32 {
+    let (x, y) = (s.hashes(a), s.hashes(b))
+    let most = std.num.min(a_at, if b_at > floor { b_at - floor } else { 0 })
+    let k: u32 = 0
+    while k < most && x[(a_at - k - 1).to_u64()] == y[(b_at - k - 1).to_u64()] { k += 1 }
+    k
+}
+
+priv fn Search.fragment(s: Search, source: u32, first: u32, last: u32) -> Fragment {
+    let f: view bcpd.source.Source = s.sources[source.to_u64()]
+    Fragment { source, first, last, from: f.line(f.tokens.start[first.to_u64()]), to: f.line(f.tokens.end[last.to_u64()]) }
+}
+
+priv fn Search.close(mut s: Search, g: Growing, source: u32, mut floors: Map<u32, u32>) {
+    let a = s.fragment(g.source, g.from, g.from + g.len - 1)
+    if a.to - a.from + 1 < s.min_lines { return }
+    let b = s.fragment(source, g.at, g.at + g.len - 1)
+    s.clones.push(Clone { a, b, tokens: g.len })
+    floors.insert(g.source, b.last + 1)
+}
+
+@derive(Copy, Eq, Ord)
+priv struct Pair { a: u32, b: u32, x: u32, y: u32 }
+
+@derive(Copy, Eq, Hash)
+priv struct Shift { a: u32, b: u32, by: i64 }
+
+/// The pairs of copies that the first pass compared with a third one only.
+priv fn Search.second(mut s: Search, t: Table) {
+    let w = s.window.to_u32()
+    let reported: Map<Shift, u64> = Map.new()
+    let ranges: Vec<Vec<(u32, u32)>> = []
+    let covered = Covered { bits: [] }
+    for _ in 0..s.sources.len() { covered.bits.push([]) }
+    for i in s.base..s.clones.len() {
+        let c = s.clones[i]
+        let (p, q) = if c.a.source < c.b.source || (c.a.source == c.b.source && c.a.first <= c.b.first) { (c.a, c.b) } else { (c.b, c.a) }
+        let key = Shift { a: p.source, b: q.source, by: q.first.to_i64() - p.first.to_i64() }
+        if reported.lookup(key) is .Some(k) { ranges[k].push((p.first, p.last)) }
+        else {
+            reported.insert(key, ranges.len())
+            ranges.push([(p.first, p.last)])
+        }
+        covered.add(c.a, s.sources)
+        covered.add(c.b, s.sources)
+    }
+    let pairs: Vec<Pair> = []
+    for e in t.seen {
+        if e.s1 == NONE { continue }
+        let p = if e.s0 < e.s1 || (e.s0 == e.s1 && e.t0 <= e.t1) { Pair { a: e.s0, b: e.s1, x: e.t0, y: e.t1 } } else { Pair { a: e.s1, b: e.s0, x: e.t1, y: e.t0 } }
+        let there = false
+        if reported.lookup(Shift { a: p.a, b: p.b, by: p.y.to_i64() - p.x.to_i64() }) is .Some(k) {
+            for r in ranges[k] { if r.0 < p.x + w && p.x <= r.1 { there = true; break } }
+        }
+        if !there { pairs.push(p) }
+    }
+    pairs.sort()
+    let i: u64 = 0
+    while i < pairs.len() {
+        let p = pairs[i]
+        let j = i + 1
+        while j < pairs.len() && follows(pairs[j - 1], pairs[j]) { j += 1 }
+        let len = (j - i).to_u32() - 1
+        i = j
+        // A clone of several windows takes one more token along where there is one, as in jscpd.
+        let (x_end, y_end) = (p.x + len + w - 1, p.y + len + w - 1)
+        if len > 0 && (x_end + 1).to_u64() < s.hashes(p.a).len() { x_end += 1 }
+        if len > 0 && (y_end + 1).to_u64() < s.hashes(p.b).len() { y_end += 1 }
+        let a = s.fragment(p.a, p.x, x_end)
+        let b = s.fragment(p.b, p.y, y_end)
+        if a.to - a.from + 1 < s.min_lines || !covered.lacks(a) || !covered.lacks(b) { continue }
+        s.clones.push(Clone { a, b, tokens: w + len })
+        covered.add(a, s.sources)
+        covered.add(b, s.sources)
+    }
+}
+
+/// The lines that clones cover, one bit for each, by source. Sources without clones have none.
+priv struct Covered { bits: Vec<Vec<u64>> }
+
+priv fn Covered.add(mut c: Covered, f: Fragment, sources: Vec<bcpd.source.Source>) {
+    let k = f.source.to_u64()
+    if c.bits[k].is_empty() { c.bits[k] = Vec.filled<u64>(sources[k].breaks.len() / 64 + 2, 0) }
+    for l in f.from..=f.to { c.bits[k][(l / 64).to_u64()] |= 1u64 << (l % 64).to_u64() }
+}
+
+priv fn Covered.lacks(c: Covered, f: Fragment) -> bool {
+    let v = c.bits[f.source.to_u64()].view_of()
+    if v.is_empty() { return true }
+    for l in f.from..=f.to { if v[(l / 64).to_u64()] & (1u64 << (l % 64).to_u64()) == 0 { return true } }
+    false
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Spot { a: u32, a_line: u32, b: u32, b_line: u32 }
+
+/// Puts the earlier copy first and drops clones that start on the same two lines as another.
+priv fn Search.settle(mut s: Search) {
+    let known: Set<Spot> = Set.new()
+    let keep = s.base
+    for i in s.base..s.clones.len() {
+        let c = s.clones[i]
+        if c.a.source > c.b.source || (c.a.source == c.b.source && c.a.from > c.b.from) { c = Clone { a: c.b, b: c.a, tokens: c.tokens } }
+        if known.insert(Spot { a: c.a.source, a_line: c.a.from, b: c.b.source, b_line: c.b.from }) {
+            s.clones[keep] = c
+            keep += 1
+        }
+    }
+    s.clones.truncate(keep)
+}
+
+priv fn follows(p: Pair, q: Pair) -> bool { q.a == p.a && q.b == p.b && q.x == p.x + 1 && q.y == p.y + 1 }

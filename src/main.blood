@@ -1,0 +1,95 @@
+/// bcpd finds copied code in JavaScript and TypeScript.
+namespace bcpd
+
+pub const VERSION: str = "0.1.0"
+
+/// Find copied code in JavaScript and TypeScript.
+@derive(cli.Command)
+priv struct Cli {
+    @cli.Command(short: "k", value_name: "N", help: "the fewest tokens that count as a copy (default 50)") priv min_tokens: Option<u64>,
+    @cli.Command(short: "l", value_name: "N", help: "the fewest lines that count as a copy (default 5)") priv min_lines: Option<u64>,
+    @cli.Command(short: "f", value_name: "LIST", help: "only these formats: javascript,jsx,tsx,typescript") priv format: Option<str>,
+    @cli.Command(value_name: "MB", help: "skip files bigger than this (default 1)") priv max_size: Option<u64>,
+    @cli.Command(value_name: "FILE", help: "write the clones as JSON, in the shape of jscpd's report (`-` for stdout)") priv json: Option<str>,
+    @cli.Command(short: "t", value_name: "PERCENT", help: "exit with 1 when more than this share of the lines is copied") priv threshold: Option<f64>,
+    @cli.Command(short: "s", help: "print the last line only") priv silent: bool,
+    @cli.Command(help: "also look in files that .gitignore leaves out") priv no_gitignore: bool,
+    @cli.Command(help: "print how long each step took") priv timings: bool,
+    @cli.Command(positional: true, value_name: "PATH", help: "the folder to scan (default: .)") priv path: Option<str>,
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) }
+}
+
+priv fn run(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } {
+    let c: Cli = try { cli.parse_versioned<Cli>("bcpd", "bcpd ${VERSION}", words)? } catch {
+        u => return match u.kind {
+            .Error { .. } => { let code = u.code; std.sys.Stdio.eprintln(cli.show(move u)); code },
+            _ => { print(std.bytes.of_str(u.message)); 0 },
+        },
+    }
+    let window = c.min_tokens ?? 50
+    let min_lines = c.min_lines ?? 5
+    if window == 0 || window > 1_000_000 || min_lines > 1_000_000 { return refuse("--min-tokens and --min-lines take 1 to 1000000") }
+    let formats: [bool; 4] = [true; 4]
+    if c.format is .Some(names) {
+        formats = [false; 4]
+        for name in names.split(",") {
+            let .Some(k) = format_index(name) else { return refuse("no format `$name`; there are javascript, jsx, tsx and typescript") }
+            formats[k] = true
+        }
+    }
+    let root = c.path ?? "."
+    if !(std.sys.Fs.exists(root) ?? false) { return refuse("no such folder: $root") }
+    let started = std.perf.now_ns()
+    let errors: Vec<str> = []
+    let found = bcpd.source.list(root, bcpd.source.Rules { gitignore: !c.no_gitignore, formats }, mut errors)
+    for e in errors { std.sys.Stdio.eprintln("bcpd: $e") }
+    found.sort_by({ a, b => a.format.index().cmp(b.format.index()).then(a.rel.cmp(b.rel)) })
+    let listed = std.perf.now_ns()
+    let limits = bcpd.source.Limits { min_tokens: window, min_lines: min_lines.to_u32(), max_size: (c.max_size ?? 1) * 1024 * 1024 }
+    let loaded = std.tasks.par_map_dynamic(found.view_of(), 8, { f => bcpd.source.load(f, limits) })
+    let sources: Vec<bcpd.source.Source> = []
+    for s in move loaded { if s is .Some(s) { sources.push(move s) } }
+    let read = std.perf.now_ns()
+    let clones = bcpd.detect.run(sources, window, min_lines.to_u32())
+    let matched = std.perf.now_ns()
+    let report = bcpd.report.Report { sources: move sources, clones: move clones }
+    let by_format = report.by_format()
+    let total = bcpd.report.total(by_format)
+    let to_stdout = c.json is .Some("-")
+    if c.json is .Some(path) {
+        let text = bcpd.report.json(report)
+        if to_stdout { print(text) } else {
+            std.sys.Fs.write(path, (move text).into_vec()) catch { _ => return refuse("cannot write $path") }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if !c.silent && !to_stdout {
+        bcpd.report.list(report, mut out)
+        bcpd.report.table(by_format, mut out)
+        out.push_byte('\n')
+    }
+    let done = std.perf.now_ns()
+    let share = std.text.fmt_f64_fixed(total.share(), 2)
+    let score = "$share% copied: ${bcpd.report.grouped(total.clones)} clones in ${bcpd.report.grouped(total.lines)} lines, ${ms(started, done)} ms\n"
+    if to_stdout { std.sys.Stdio.eprintln(score.trim()) } else { out.push_str(score); print(out) }
+    if c.timings { std.sys.Stdio.eprintln("list ${ms(started, listed)} ms, read ${ms(listed, read)} ms, match ${ms(read, matched)} ms, report ${ms(matched, done)} ms") }
+    if c.threshold is .Some(most) && total.share() > most { return 1 }
+    0
+}
+
+priv fn format_index(name: str) -> Option<u64> {
+    match name.trim() { "javascript" => .Some(0), "jsx" => .Some(1), "tsx" => .Some(2), "typescript" => .Some(3), _ => .None }
+}
+
+priv fn refuse(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bcpd: $message")
+    2
+}
+
+/// A reader that stops early, such as `head`, is no error.
+priv fn print(text: [u8]) needs { std.sys.Stdio } { std.sys.Stdio.write_out(text) catch { _ => () } }
+
+priv fn ms(a: u64, b: u64) -> u64 { (b - a) / 1_000_000 }

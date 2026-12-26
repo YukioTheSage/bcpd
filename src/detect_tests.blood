@@ -1,0 +1,86 @@
+namespace bcpd.detect
+
+/// `n` lines of seven tokens, `name` in each.
+priv fn lines(name: str, n: u64) -> str {
+    let out = ""
+    for i in 0..n { out.push("const $name$i = $i + ${i + 1};\n") }
+    out
+}
+
+/// The clones in two files, as `a:from-to b:from-to tokens`.
+priv fn found(a: str, b: str, window: u64, min_lines: u32) -> Vec<str> needs { std.tasks.Tasks } {
+    let limits = bcpd.source.Limits { min_tokens: window, min_lines: 1, max_size: 1 << 20 }
+    let sources: Vec<bcpd.source.Source> = []
+    if bcpd.source.parse("a", .TypeScript, std.bytes.of_str(a), limits) is .Some(s) { sources.push(move s) }
+    if bcpd.source.parse("b", .TypeScript, std.bytes.of_str(b), limits) is .Some(s) { sources.push(move s) }
+    let out: Vec<str> = []
+    for c in run(sources, window, min_lines) {
+        out.push("${sources[c.a.source.to_u64()].path}:${c.a.from}-${c.a.to} ${sources[c.b.source.to_u64()].path}:${c.b.from}-${c.b.to} ${c.tokens}")
+    }
+    out
+}
+
+test "code copied into another file is found, from its first to its last token" {
+    provide { std.tasks.PoolTasks } {
+        assert found("${lines("a", 4)}${lines("same", 10)}${lines("b", 4)}", "${lines("c", 7)}${lines("same", 10)}${lines("d", 4)}", 50, 5) == ["a:4-15 b:7-18 72"]
+    }
+}
+
+test "a copy with other names is not the same code" {
+    provide { std.tasks.PoolTasks } { assert found(lines("a", 20), lines("b", 20), 50, 5).is_empty() }
+}
+
+test "copies shorter than the limits are left out" {
+    provide { std.tasks.PoolTasks } {
+        let one = lines("x", 20).replace("\n", " ")
+        let few = lines("same", 7)
+        assert found(one, one, 50, 5).is_empty() && found(few, few, 50, 5).is_empty() && found(few, few, 20, 5) == ["a:1-7 b:1-7 49"]
+    }
+}
+
+test "code between ignore markers is left out" {
+    provide { std.tasks.PoolTasks } {
+        let code = "// jscpd:ignore-start\n${lines("same", 20)}// jscpd:ignore-end\n"
+        assert found("$code${lines("a", 1)}", "$code${lines("b", 1)}", 6, 1).is_empty()
+    }
+}
+
+/// Pseudorandom numbers, the same on each run.
+@overflow(wrap)
+priv fn next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+test "no window that comes twice slips through the filters" {
+    let state: u64 = 7
+    let pairs: u64 = 0
+    for window in [1u64, 2, 5, 15, 16, 17, 50, 80] {
+        for round in 0..30u64 {
+            // Few different tokens make many repeats, many make few.
+            let kinds = [2u64, 5, 200][round % 3]
+            let h: Vec<u64> = []
+            for _ in 0..window + next(mut state) % 300 { h.push((next(mut state) % kinds + 1) * 0x9E37_79B9_7F4A) }
+            // One stretch is there twice for sure.
+            for i in 0..h.len() { if next(mut state) % 50 == 0 { break }; h.push(h[i]) }
+            let repeated = repeats_for(64)
+            let exact = repeats_for(64)
+            let m = marks(h, window)
+            let _ = note_marks(m, repeated)
+            let hits = again(candidates(h, m, window, repeated, exact), exact)
+            let kept: Set<u32> = Set.new()
+            for x in hits { let _ = kept.insert(x.at) }
+            let last = h.len() - window
+            for a in 0..=last {
+                for b in a + 1..=last {
+                    let same = true
+                    for k in 0..window { if h[a + k] != h[b + k] { same = false; break } }
+                    if !same { continue }
+                    pairs += 1
+                    if !kept.contains(a.to_u32()) || !kept.contains(b.to_u32()) { assert false }
+                }
+            }
+        }
+    }
+    assert pairs > 10_000
+}

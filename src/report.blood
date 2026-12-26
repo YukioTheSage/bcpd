@@ -1,0 +1,197 @@
+/// The reports: the clone list and table for people, and JSON in the shape of jscpd's.
+namespace bcpd.report
+
+@derive(Copy)
+pub struct Totals { pub sources: u64, pub lines: u64, pub tokens: u64, pub clones: u64, pub copied_lines: u64, pub copied_tokens: u64 }
+
+pub fn Totals.none() -> Totals { Totals { sources: 0, lines: 0, tokens: 0, clones: 0, copied_lines: 0, copied_tokens: 0 } }
+
+pub fn Totals.plus(a: Totals, b: Totals) -> Totals {
+    Totals {
+        sources: a.sources + b.sources, lines: a.lines + b.lines, tokens: a.tokens + b.tokens, clones: a.clones + b.clones,
+        copied_lines: a.copied_lines + b.copied_lines, copied_tokens: a.copied_tokens + b.copied_tokens,
+    }
+}
+
+/// How much of the lines is copied, in percent.
+pub fn Totals.share(t: Totals) -> f64 { percent(t.copied_lines, t.lines) }
+
+priv fn percent(part: u64, whole: u64) -> f64 { if whole == 0 { 0.0 } else { part.to_f64() / whole.to_f64() * 100.0 } }
+
+pub struct Report { pub sources: Vec<bcpd.source.Source>, pub clones: Vec<bcpd.detect.Clone> }
+
+/// The totals of each format, by `Format.index`.
+pub fn Report.by_format(r: Report) -> [Totals; 4] {
+    let out: [Totals; 4] = [Totals.none(); 4]
+    for s in r.sources {
+        let t = Totals { sources: 1, lines: s.lines.to_u64(), tokens: s.count.to_u64(), ..Totals.none() }
+        out[s.format.index()] = out[s.format.index()].plus(t)
+    }
+    for c in r.clones {
+        let k = r.sources[c.a.source.to_u64()].format.index()
+        out[k] = out[k].plus(Totals { clones: 1, copied_lines: c.lines(), copied_tokens: c.tokens.to_u64(), ..Totals.none() })
+    }
+    out
+}
+
+pub fn total(by_format: [Totals; 4]) -> Totals {
+    let t = Totals.none()
+    for f in by_format { t = t.plus(f) }
+    t
+}
+
+priv const FORMATS: [bcpd.lex.Format; 4] = [.JavaScript, .Jsx, .Tsx, .TypeScript]
+
+// ── For people ──────────────────────────────────────────────────────────────────────────────
+
+/// Every clone, as two places to open.
+pub fn list(r: Report, mut out: std.bytes.Bytes) {
+    for c in r.clones {
+        let s: view bcpd.source.Source = r.sources[c.a.source.to_u64()]
+        out.push_str("Clone found (${s.format.name()}), ${c.lines()} lines, ${c.tokens} tokens\n")
+        place(r, c.a, "  ", mut out)
+        place(r, c.b, "  ", mut out)
+    }
+    if !r.clones.is_empty() { out.push_byte('\n') }
+}
+
+priv fn place(r: Report, f: bcpd.detect.Fragment, lead: str, mut out: std.bytes.Bytes) {
+    let s: view bcpd.source.Source = r.sources[f.source.to_u64()]
+    let column = s.column(s.tokens.start[f.first.to_u64()]) + 1
+    out.push_str(lead)
+    push_path(mut out, s.path)
+    out.push_str(":${f.from}:$column to line ${f.to}\n")
+}
+
+/// Control characters in a name could move the cursor or recolor the terminal.
+priv fn push_path(mut out: std.bytes.Bytes, path: str) {
+    for b in std.bytes.of_str(path) { out.push_byte(if b < ' ' || b == 0x7F { '?' } else { b }) }
+}
+
+pub fn table(by_format: [Totals; 4], mut out: std.bytes.Bytes) {
+    row(["Format", "Files", "Lines", "Tokens", "Clones", "Copied lines", "Copied tokens"], mut out)
+    for f in FORMATS {
+        let t = by_format[f.index()]
+        if t.sources > 0 { row(cells(f.name(), t), mut out) }
+    }
+    row(cells("total", total(by_format)), mut out)
+}
+
+priv fn cells(name: str, t: Totals) -> [str; 7] {
+    [
+        name.clone(), grouped(t.sources), grouped(t.lines), grouped(t.tokens), grouped(t.clones),
+        "${grouped(t.copied_lines)} (${std.text.fmt_f64_fixed(t.share(), 2)}%)",
+        "${grouped(t.copied_tokens)} (${std.text.fmt_f64_fixed(percent(t.copied_tokens, t.tokens), 2)}%)",
+    ]
+}
+
+priv fn row(cells: [str; 7], mut out: std.bytes.Bytes) {
+    let widths: [u64; 7] = [10, 9, 12, 13, 9, 20, 22]
+    for i in 0..7u64 {
+        let pad = widths[i].saturating_sub(cells[i].len())
+        if i == 0 { out.push_str(cells[i]) }
+        for _ in 0..pad { out.push_byte(' ') }
+        if i > 0 { out.push_str(cells[i]) }
+    }
+    out.push_byte('\n')
+}
+
+/// `4778544` as `4,778,544`.
+pub fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = std.bytes.Bytes.new()
+    let left = digits.len()
+    for b in std.bytes.of_str(digits) {
+        out.push_byte(b)
+        left -= 1
+        if left > 0 && left % 3 == 0 { out.push_byte(',') }
+    }
+    out.to_str() ?? digits
+}
+
+// ── JSON ────────────────────────────────────────────────────────────────────────────────────
+
+pub fn json(r: Report) -> std.bytes.Bytes {
+    let w = std.json.Writer.with_capacity(r.clones.len() * 1200 + 1024)
+    w.begin_object()
+    w.key("duplicates")
+    w.begin_array()
+    for c in r.clones { duplicate(r, c, mut w) }
+    w.end_array()
+    let by_format = r.by_format()
+    w.key("statistics")
+    w.begin_object()
+    w.key("formats")
+    w.begin_object()
+    for f in FORMATS {
+        if by_format[f.index()].sources == 0 { continue }
+        w.key(f.name())
+        statistics(by_format[f.index()], mut w)
+    }
+    w.end_object()
+    w.key("total")
+    statistics(total(by_format), mut w)
+    w.end_object()
+    w.end_object()
+    (move w).finish_bytes()
+}
+
+priv fn duplicate(r: Report, c: bcpd.detect.Clone, mut w: std.json.Writer) {
+    let s: view bcpd.source.Source = r.sources[c.a.source.to_u64()]
+    w.begin_object()
+    w.field_str("format", s.format.name())
+    w.field_str("kind", "exact")
+    w.field_u64("lines", c.lines())
+    w.field_u64("tokens", c.tokens.to_u64())
+    w.key("firstFile")
+    side(r, c.a, mut w)
+    w.key("secondFile")
+    side(r, c.b, mut w)
+    w.field_str("fragment", s.lines_text(c.a.from, c.a.to))
+    w.end_object()
+}
+
+/// The text of lines `from` to `to`, with `\n` between them whatever the file has.
+priv fn bcpd.source.Source.lines_text(s: bcpd.source.Source, from: u32, to: u32) -> str {
+    let a = if from == 1 { 0u64 } else { s.breaks[from.to_u64() - 2].to_u64() + 1 }
+    let b = if to.to_u64() > s.breaks.len() { s.text.len() } else { s.breaks[to.to_u64() - 1].to_u64() }
+    let text = std.bytes.to_str(s.text[a..b]) ?? ""
+    if std.bytes.find_byte(s.text, a, b, '\r') == b { return text }
+    let whole = text.replace("\r\n", "\n")
+    if to.to_u64() <= s.breaks.len() && whole.ends_with("\r") { whole = whole[0..whole.len() - 1].clone() }
+    whole
+}
+
+priv fn side(r: Report, f: bcpd.detect.Fragment, mut w: std.json.Writer) {
+    let s: view bcpd.source.Source = r.sources[f.source.to_u64()]
+    w.begin_object()
+    w.field_str("name", s.path)
+    w.field_u64("start", f.from.to_u64())
+    w.field_u64("end", f.to.to_u64())
+    w.key("startLoc")
+    location(s, s.tokens.start[f.first.to_u64()], mut w)
+    w.key("endLoc")
+    location(s, s.tokens.end[f.last.to_u64()], mut w)
+    w.end_object()
+}
+
+priv fn location(s: bcpd.source.Source, at: u32, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("line", s.line(at).to_u64())
+    w.field_u64("column", s.column(at).to_u64())
+    w.field_u64("position", at.to_u64())
+    w.end_object()
+}
+
+priv fn statistics(t: Totals, mut w: std.json.Writer) {
+    w.begin_object()
+    w.field_u64("lines", t.lines)
+    w.field_u64("tokens", t.tokens)
+    w.field_u64("sources", t.sources)
+    w.field_u64("clones", t.clones)
+    w.field_u64("duplicatedLines", t.copied_lines)
+    w.field_u64("duplicatedTokens", t.copied_tokens)
+    w.field_f64("percentage", t.share())
+    w.field_f64("percentageTokens", percent(t.copied_tokens, t.tokens))
+    w.end_object()
+}

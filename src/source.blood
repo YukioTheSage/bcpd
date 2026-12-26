@@ -1,0 +1,147 @@
+/// Finding the files to compare and reading them.
+namespace bcpd.source
+
+pub struct Source {
+    /// Below the scanned folder, as reports show it.
+    pub path: str
+    pub format: bcpd.lex.Format
+    pub text: Vec<u8>
+    pub tokens: bcpd.lex.Tokens
+    /// See `detect.marks`.
+    pub marks: Vec<u64>
+    /// Where each line break is.
+    pub breaks: Vec<u32>
+    /// The line of the last token, and how many tokens there are, ignored ones included.
+    pub lines: u32
+    pub count: u32
+}
+
+/// The line, from 1, and the column, from 0, of a byte.
+pub fn Source.line(s: Source, at: u32) -> u32 { s.breaks_before(at) + 1 }
+
+pub fn Source.column(s: Source, at: u32) -> u32 {
+    let k = s.breaks_before(at)
+    if k == 0 { at } else { at - s.breaks[k.to_u64() - 1] - 1 }
+}
+
+priv fn Source.breaks_before(s: Source, at: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = s.breaks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.breaks[mid] < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo.to_u32()
+}
+
+@derive(Copy)
+pub struct Limits { pub min_tokens: u64, pub min_lines: u32, pub max_size: u64 }
+
+@derive(Copy)
+pub struct Rules { pub gitignore: bool, pub formats: [bool; 4] }
+
+pub struct Found { pub root: str, pub rel: str, pub format: bcpd.lex.Format }
+
+pub fn Found.path(f: Found) -> str { if f.rel.is_empty() { f.root.clone() } else { std.path.join(f.root, f.rel) } }
+
+/// The files under `root` that hold JavaScript or TypeScript.
+pub fn list(root: str, rules: Rules, mut errors: Vec<str>) -> Vec<Found> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Found> = []
+    let options = walk.Options.new([root.clone()])
+    options.hidden = true
+    options.sorted = false
+    options.no_ignore = !rules.gitignore
+    if rules.gitignore { options.global_ignore = walk.resolve_global_ignore_env() }
+    let w = walk.Walk.new(options)
+    while w.next() is .Some(e) {
+        if !(e.kind is .File) { continue }
+        let format = bcpd.lex.format_of(e.name) ?? (script(e) ?? continue)
+        if !rules.formats[format.index()] { continue }
+        out.push(Found { root: root.clone(), rel: if e.depth == 0 { "" } else { e.rel.clone() }, format })
+    }
+    for e in w.all_errors() { errors.push(e.clone()) }
+    out
+}
+
+/// A file without an extension that Node.js runs.
+priv fn script(e: walk.Entry) -> Option<bcpd.lex.Format> needs { std.sys.Fs } {
+    if e.name.contains(".") { return .None }
+    let data = std.sys.Fs.read(e.path) ?? return .None
+    let n = std.num.min(data.len(), 200)
+    if n < 2 || data[0] != '#' || data[1] != '!' { return .None }
+    let line = data[0..std.bytes.find_byte(data, 0, n, '\n')]
+    if bcpd.lex.contains(line, b"node") && !bcpd.lex.contains(line, b"python") { .Some(.JavaScript) } else { .None }
+}
+
+/// The file with its tokens; `None` when it is not UTF-8, or too small or too big to hold a clone.
+pub fn load(f: Found, limits: Limits) -> Option<Source> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read(f.path()) ?? return .None
+    parse(f.rel, f.format, move text, limits)
+}
+
+/// The same for a text that is there already.
+pub fn parse(path: str, format: bcpd.lex.Format, move text: Vec<u8>, limits: Limits) -> Option<Source> {
+    let n = text.len()
+    if n == 0 || n > limits.max_size { return .None }
+    std.bytes.validate_utf8(text) catch { _ => return .None }
+    let (breaks, marked) = survey(text)
+    let lines = breaks.len() + (if text[n - 1] == '\n' { 0u64 } else { 1u64 })
+    if lines < limits.min_lines.to_u64() { return .None }
+    let tokens = bcpd.lex.read(format, text)
+    let count = tokens.len()
+    if count < limits.min_tokens { return .None }
+    let s = Source { path: path.clone(), format, text: move text, tokens: move tokens, marks: [], breaks: move breaks, lines: 0, count: count.to_u32() }
+    s.lines = s.line(s.tokens.start[count - 1])
+    if marked { s.drop_ignored() }
+    s.marks = bcpd.detect.marks(s.tokens.hash, limits.min_tokens)
+    .Some(move s)
+}
+
+/// The line breaks, and whether `jsc` occurs, which an ignore marker needs.
+priv fn survey(d: [u8]) -> (Vec<u32>, bool) {
+    let n = d.len()
+    let out = Vec.with_capacity<u32>(n / 32 + 8)
+    let marked = false
+    let i: u64 = 0
+    while i + 66 <= n {
+        let m = std.bytes.mask64(d, i, '\n')
+        while m != 0 { out.push((i + m.trailing_zeros()).to_u32()); m &= m - 1 }
+        if !marked && std.bytes.mask64(d, i, 'j') & std.bytes.mask64(d, i + 1, 's') & std.bytes.mask64(d, i + 2, 'c') != 0 { marked = true }
+        i += 64
+    }
+    if n - i >= 3 && bcpd.lex.contains(d[i..n], b"jsc") { marked = true }
+    while i < n { if d[i] == '\n' { out.push(i.to_u32()) }; i += 1 }
+    (move out, marked)
+}
+
+/// Takes out the tokens between `jscpd:ignore-start` and `jscpd:ignore-end`.
+priv fn Source.drop_ignored(mut s: Source) {
+    let ranges: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while next_marker(s.text, from, b"jscpd:ignore-start") is .Some(a) {
+        let .Some(b) = next_marker(s.text, a + 18, b"jscpd:ignore-end") else { break }
+        ranges.push((a + 18, b))
+        from = b + 16
+    }
+    if ranges.is_empty() { return }
+    let kept = bcpd.lex.Tokens { hash: [], start: [], end: [] }
+    for i in 0..s.tokens.len() {
+        let (a, b) = (s.tokens.start[i], s.tokens.end[i])
+        let out = false
+        for r in ranges { if a.to_u64() < r.1 && b.to_u64() > r.0 { out = true } }
+        if out { continue }
+        kept.hash.push(s.tokens.hash[i])
+        kept.start.push(a)
+        kept.end.push(b)
+    }
+    s.tokens = move kept
+}
+
+priv fn next_marker(d: [u8], from: u64, marker: [u8]) -> Option<u64> {
+    let i = from
+    while i + marker.len() <= d.len() {
+        if d[i] == marker[0] && std.bytes.eq(d[i..i + marker.len()], marker) { return .Some(i) }
+        i += 1
+    }
+    .None
+}

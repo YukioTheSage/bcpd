@@ -1,0 +1,8 @@
+Package {
+    name: "bcpd"
+    version: "0.1.0"
+    toolchain: "0.0.23"
+    src: "src"
+    entry: "bcpd.main"
+    deps: [Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
+}

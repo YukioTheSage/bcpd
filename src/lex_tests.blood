@@ -1,0 +1,49 @@
+namespace bcpd.lex
+
+/// The tokens of `code`, with a space between them.
+priv fn split(format: Format, code: str) -> str {
+    let t = read(format, std.bytes.of_str(code))
+    let out = ""
+    for i in 0..t.len() {
+        if i > 0 { out.push(" ") }
+        out.push(code[t.start[i].to_u64()..t.end[i].to_u64()])
+    }
+    out
+}
+
+test "comments are no tokens" {
+    assert split(.TypeScript, "a // b\n/* c */ d") == "a d"
+}
+
+test "a slash after a value divides, and starts a regex elsewhere" {
+    assert split(.JavaScript, "a / b / c") == "a / b / c" && split(.JavaScript, "x = /[/ ]b/g;") == "x = /[/ ]b/g ;"
+}
+
+test "closing angle brackets of types are single tokens" {
+    assert split(.TypeScript, "let a: Map<string, Set<b>> = c >> d;") == "let a : Map < string , Set < b > > = c >> d ;"
+}
+
+test "equal code has equal hashes whatever is around it" {
+    let a = read(.TypeScript, std.bytes.of_str("const x = 1;"))
+    let b = read(.TypeScript, std.bytes.of_str("/* moved */\n  const   x =\n1 ;"))
+    assert a.hash == b.hash && a.len() == 5
+}
+
+test "names, numbers and strings differ" {
+    let a = read(.TypeScript, std.bytes.of_str("f(1, 'a')"))
+    let b = read(.TypeScript, std.bytes.of_str("g(2, 'b')"))
+    assert a.len() == b.len() && a.hash[0] != b.hash[0] && a.hash[2] != b.hash[2] && a.hash[4] != b.hash[4] && a.hash[1] == b.hash[1]
+}
+
+test "formats go by the extension" {
+    assert format_of("a.mts") == .Some(.TypeScript) && format_of("a.cjs") == .Some(.JavaScript) && format_of("a.tsx") == .Some(.Tsx) && format_of("a.css") == .None
+}
+
+test "tokens of broken code stay inside it" {
+    for code in ["`$${", "'a", "/*", "a = /b", "<a", "<a>{", "\\", "`", "}}}", "0x", "<T,>(", "#", "@"] {
+        for f in [Format.JavaScript, .Jsx, .Tsx, .TypeScript] {
+            let t = read(f, std.bytes.of_str(code))
+            for i in 0..t.len() { assert t.start[i] < t.end[i] && t.end[i].to_u64() <= code.len() }
+        }
+    }
+}
