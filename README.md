@@ -73,3 +73,7 @@ All cores read and tokenize files at once. Almost every 50-token window in a cod
 JavaScript and TypeScript only, one folder at a time. jscpd also covers many other languages, baselines, configuration files and near-miss clones. Percentages include tests and fixtures, as in jscpd.
 
 Tests: `blood test`.
+
+## License
+
+[MIT](LICENSE). The matching rules follow jscpd, whose notice is in [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES).
